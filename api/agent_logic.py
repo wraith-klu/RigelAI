@@ -31,10 +31,25 @@ dotenv_path = os.path.join(BASE_DIR, ".env")
 if os.path.exists(dotenv_path):
     load_dotenv(dotenv_path)
 
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "cohere/north-mini-code:free")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-# INIT OPENROUTER CLIENT
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemma-3-27b-it:free")
+
+# INIT GEMINI CLIENT (PRIMARY)
+gemini_client = None
+if OpenAI and GEMINI_API_KEY:
+    try:
+        gemini_client = OpenAI(
+            api_key=GEMINI_API_KEY,
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        )
+    except Exception as e:
+        print("Gemini auth failed:", e)
+        gemini_client = None
+
+# INIT OPENROUTER CLIENT (FALLBACK)
 client = None
 if OpenAI and OPENROUTER_API_KEY:
     try:
@@ -844,23 +859,69 @@ def generate_fallback_review_notes(
         return "\n".join([sec1, sec2, sec3, sec4, sec5])
 
 
-def call_llm(prompt: str, system_message: str, temperature: float, max_tokens: int) -> str:
-    if not client:
-        return "LLM client not configured."
+OPENROUTER_FALLBACK_MODELS = [
+    "google/gemma-3-27b-it:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "mistralai/mistral-small-3.1-24b-instruct:free",
+]
 
-    try:
-        completion = client.chat.completions.create(
-            model=OPENROUTER_MODEL,
-            messages=[
-                {"role": "system", "content": system_message},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=temperature,
-            max_tokens=max_tokens,
+
+def _create_chat_completion(messages: list, temperature: float, max_tokens: int) -> str:
+    """Try Gemini first, then fall back to OpenRouter models."""
+    errors = []
+
+    if gemini_client:
+        try:
+            completion = gemini_client.chat.completions.create(
+                model=GEMINI_MODEL,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            content = completion.choices[0].message.content
+            if content:
+                return content
+        except Exception as e:
+            errors.append(f"Gemini ({GEMINI_MODEL}): {e}")
+            print(f"Gemini call failed, falling back to OpenRouter: {e}")
+
+    if client:
+        candidates = [OPENROUTER_MODEL] + [
+            m for m in OPENROUTER_FALLBACK_MODELS if m != OPENROUTER_MODEL
+        ]
+        for model_name in candidates:
+            try:
+                completion = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                content = completion.choices[0].message.content
+                if content:
+                    return content
+            except Exception as e:
+                errors.append(f"OpenRouter ({model_name}): {e}")
+                print(f"OpenRouter model {model_name} failed: {e}")
+
+    if not gemini_client and not client:
+        return (
+            "⚠️ **Backend LLM not configured.** "
+            "Please set `GEMINI_API_KEY` (or `OPENROUTER_API_KEY`) in your `.env` file and restart the backend."
         )
-        return completion.choices[0].message.content
-    except Exception as e:
-        return f"LLM call failed: {e}"
+
+    return "❌ LLM call failed: " + " | ".join(errors)
+
+
+def call_llm(prompt: str, system_message: str, temperature: float, max_tokens: int) -> str:
+    return _create_chat_completion(
+        messages=[
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
 
 
 # MAIN ANALYSIS FUNCTION
@@ -951,24 +1012,12 @@ def analyze_user_query(
         # Add current user message
         messages_for_llm.append({"role": "user", "content": user_query})
 
-        # Call LLM with full history
-        llm_response = "No response received."
-        if client:
-            try:
-                completion = client.chat.completions.create(
-                    model=OPENROUTER_MODEL,
-                    messages=messages_for_llm,
-                    temperature=0.5,
-                    max_tokens=3500,
-                )
-                llm_response = completion.choices[0].message.content
-            except Exception as e:
-                llm_response = f"❌ LLM call failed: {e}"
-        else:
-            llm_response = (
-                "⚠️ **Backend LLM not configured.** "
-                "Please set `OPENROUTER_API_KEY` in your `.env` file and restart the backend."
-            )
+        # Call LLM with full history (Gemini primary, OpenRouter fallback)
+        llm_response = _create_chat_completion(
+            messages=messages_for_llm,
+            temperature=0.5,
+            max_tokens=3500,
+        )
 
         return {
             "llm_analysis": {
