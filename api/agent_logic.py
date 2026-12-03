@@ -35,7 +35,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemma-3-27b-it:free")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 
 # INIT GEMINI CLIENT (PRIMARY)
 gemini_client = None
@@ -859,31 +859,42 @@ def generate_fallback_review_notes(
         return "\n".join([sec1, sec2, sec3, sec4, sec5])
 
 
+GEMINI_FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+]
+
 OPENROUTER_FALLBACK_MODELS = [
-    "google/gemma-3-27b-it:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
+    "openrouter/free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
 ]
 
 
 def _create_chat_completion(messages: list, temperature: float, max_tokens: int) -> str:
-    """Try Gemini first, then fall back to OpenRouter models."""
+    """Try Gemini models first, then fall back to live free OpenRouter models."""
     errors = []
 
     if gemini_client:
-        try:
-            completion = gemini_client.chat.completions.create(
-                model=GEMINI_MODEL,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-            content = completion.choices[0].message.content
-            if content:
-                return content
-        except Exception as e:
-            errors.append(f"Gemini ({GEMINI_MODEL}): {e}")
-            print(f"Gemini call failed, falling back to OpenRouter: {e}")
+        gemini_candidates = [GEMINI_MODEL] + [
+            m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL
+        ]
+        for g_model in gemini_candidates:
+            try:
+                completion = gemini_client.chat.completions.create(
+                    model=g_model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                content = completion.choices[0].message.content
+                if content:
+                    return content
+            except Exception as e:
+                errors.append(f"Gemini ({g_model}): {e}")
+                print(f"Gemini model {g_model} failed, trying next: {e}")
 
     if client:
         candidates = [OPENROUTER_MODEL] + [
